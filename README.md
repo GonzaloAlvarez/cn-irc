@@ -100,6 +100,12 @@ Recreating `lurker` (every app update) does **not** disconnect: the engine keeps
 
 After a `git pull` that changes `kill-switch/ts-irc-init.sh`, the new rules apply only when `ts-irc` is recreated.
 
+How the namespace recovers (drilled 2026-12-20):
+
+- **Sidecar recreated** (new container id — an image update, a compose change): the watchdog sees the drift and recreates the six dependents; about 40 seconds until Lurker is healthy again and the Consul check passes.
+- **Sidecar restarted in place** (`docker restart`, same id): the watchdog cannot see it. The dependents sit in the old namespace, which has only loopback left — nothing can leave — until the reconciler's next run (at most 5 minutes) finds them `netns-stale` and recreates them. To skip the wait: `sudo /usr/local/lib/amun/reconcile-stack.sh cn-irc ~/cn-irc cn-irc` with the three `RESILIENCE_*` variables from `/etc/cron.d/cn-irc-reconcile`.
+- A recreate that lands in the half minute before a reconciler tick (`*/5`) makes the watchdog and the reconciler recreate the dependents at the same moment; one loses a container-name conflict and a service can be left in `Created` (it was promtail). The next reconciler run starts it. Avoid minutes ending in 4 and 9 for planned recreates.
+
 ## Health checks first
 
 ```sh
