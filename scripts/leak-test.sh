@@ -26,7 +26,7 @@ P="${CN_IRC_PROJECT:-cn-irc}"
 SIDE="${P}-ts-irc-1"
 EXIT_NODE=100.64.0.17
 VPS="$(grep -E '^INFRA_VPS_TAILNET_IP=' .env 2>/dev/null | cut -d= -f2-)"; VPS="${VPS:-100.64.0.1}"
-GW="$(docker network inspect "${P}_default" --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}' 2>/dev/null)"; GW="${GW:-172.30.13.1}"
+GW="$(docker network inspect "${P}_default" --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}' 2>/dev/null)"; GW="${GW:-172.30.13.128}"
 DRILL=0
 case "${1:-}" in
   --drill) DRILL=1 ;;

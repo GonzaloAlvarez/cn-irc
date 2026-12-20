@@ -115,7 +115,7 @@ cat textfile/irc_probe.prom                                   # what the alerts 
 
 `kill-switch/ts-irc-init.sh` sets the namespace's OUTPUT policy to DROP before tailscaled starts and then allows, in order: tailscaled's own packets, replies, MagicDNS, and everything else only through `tailscale0`, i.e. the exit node. Two UID-scoped additions: the decoder (UID 1000) may answer Lurker but may not dial loopback or any private range; the app (UID 1024) may not dial tailnet peers. The header of the script explains every rule.
 
-- `scripts/leak-test.sh` proves all of it from inside each container; `--drill` also clears the exit node for about 30 seconds and shows that nothing leaves.
+- `scripts/leak-test.sh` proves all of it from inside each container; `--drill` also clears the exit node for about 30 seconds and shows that nothing leaves. (The bridge gateway it probes is `172.30.13.128`, not `.1`: with `ip_range` set Docker takes the gateway from that range.)
 - If the drill is interrupted, the exit node stays cleared (it is saved in the sidecar's state, and survives a restart). That is fail-closed, not a leak; restore with
   `docker exec cn-irc-ts-irc-1 tailscale set --exit-node=100.64.0.17 --exit-node-allow-lan-access=true`.
 - The sidecar's healthcheck asserts the rules are present; the decoder runs its own containment self-test every ten minutes and answers 503 (previews go blank) while any private target is reachable — metric `irc_previews_selftest_ok`.
@@ -188,9 +188,10 @@ There is no dashboard: nothing here is worth a panel beyond the alerts.
 
 ## Verification
 
-- `test/run.sh` on a Linux Docker host: a throwaway, network-isolated project that proves the image runs as 1024:100, receives a DCC SEND end to end (CRC verified, file owned 1024:100), and that `bootstrap.py`, `snapshot.sh`, `probe.sh` and `recovery-link` work. Use it after an upstream release that touches DCC.
+- `test/run.sh` on a Linux Docker host: a throwaway, network-isolated project that proves the image runs as 1024:100, receives a DCC SEND end to end (CRC verified, file owned 1024:100), that `bootstrap.py`, `snapshot.sh`, `probe.sh` and `recovery-link` work, and that recreating the app leaves the IRC socket open (the engine). Use it after an upstream release that touches DCC or the engine.
 - `scripts/leak-test.sh --drill`: egress identity, kill-switch, decoder and app containment.
-- Ingress: step-ca leaf on the LAN, LE on the tailnet, `irc.kaiser.lan` 301s, the WebSocket stays up, the Consul check for `irc` is passing.
+- `test/ws-hold.sh` on the operator Mac (LAN + the tailnet proxy): signs in, holds the WebSocket for 11 minutes through kaiser's traefik-lan and through the VPS traefik-lab at once, with a browser-style Origin, and reports whether each survived.
+- Ingress: step-ca leaf on the LAN, LE on the tailnet, `irc.kaiser.lan` 301s, the Consul check for `irc` is passing.
 - `amun-docker/verify --host kaiser.lan`; `docker restart cn-irc-ts-irc-1` → the watchdog recreates the six dependents and the rules are back.
 - Backup: `scripts/snapshot.sh`, then `docker exec cn-irc-backup-1 /usr/bin/backup`; the object in S3 `irc/` and the file on WebDAV `/irc/`; the restore rehearsal above.
 

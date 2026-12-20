@@ -11,7 +11,8 @@
 # Proves: the kill-switch script installs on this kernel; the upstream image
 # runs as 1024:100; a DCC SEND is received end to end and lands under
 # <dir>/<username>/ owned 1024:100 with a verified CRC; scripts/bootstrap.py,
-# snapshot.sh and probe.sh work; `npm run recovery-link` (break-glass) works.
+# snapshot.sh and probe.sh work; `npm run recovery-link` (break-glass) works;
+# recreating the app (what every update does) leaves the IRC socket open.
 #
 # Linux only: step 1 needs /lib/modules, and file ownership on Docker Desktop
 # bind mounts and volumes is not representative.
@@ -105,6 +106,33 @@ else
 fi
 link="$(dc exec -T lurker npm run --silent recovery-link -- smoke --url https://irc.example.test 2>&1 | tail -5)"
 grep -q 'https://irc.example.test/' <<<"$link"; judge $? "recovery-link (break-glass) mints a link as UID 1024" "recovery-link: $link"
+
+section "6. the engine keeps IRC connected across an app recreate"
+# What every Watchtower update of the app does. The fake server logs each
+# registration and each closed socket; neither count may move.
+reg_before="$(dc logs fakeirc 2>&1 | grep -c 'registered smoker')"
+drop_before="$(dc logs fakeirc 2>&1 | grep -c 'client smoker disconnected')"
+dc up -d --force-recreate --no-deps lurker >/dev/null 2>&1
+st=starting
+for _ in $(seq 1 60); do
+  st="$(docker inspect --format '{{.State.Health.Status}}' "${P}-lurker-1" 2>/dev/null || echo missing)"
+  [[ "$st" == "healthy" ]] && break
+  sleep 3
+done
+sleep 5
+reg_after="$(dc logs fakeirc 2>&1 | grep -c 'registered smoker')"
+drop_after="$(dc logs fakeirc 2>&1 | grep -c 'client smoker disconnected')"
+if [[ "$st" == "healthy" && "$reg_before" -ge 1 && "$reg_after" == "$reg_before" && "$drop_after" == "$drop_before" ]]; then
+  pass "app recreated; the IRC socket stayed open (registrations $reg_after, disconnects $drop_after — unchanged)"
+else
+  bad "app recreate disturbed IRC: lurker '$st', registrations $reg_before → $reg_after, disconnects $drop_before → $drop_after"
+fi
+if CN_IRC_PROJECT="$P" CN_IRC_TEXTFILE_DIR="$TFDIR" ../scripts/probe.sh >"$TFDIR/probe.log" 2>&1 \
+   && grep -qE '^irc_engine_held_connections [1-9]' "$TFDIR/irc_probe.prom"; then
+  pass "the new app attached to the engine's held connection ($(grep -E '^irc_engine_held_connections ' "$TFDIR/irc_probe.prom"))"
+else
+  bad "after the recreate the engine reports no held connection"; indent "$TFDIR/irc_probe.prom" 2>/dev/null
+fi
 
 if (( fail )); then
   section "logs"
