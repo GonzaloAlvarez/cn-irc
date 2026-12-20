@@ -126,6 +126,8 @@ cat textfile/irc_probe.prom                                   # what the alerts 
   `docker exec cn-irc-ts-irc-1 tailscale set --exit-node=100.64.0.17 --exit-node-allow-lan-access=true`.
 - The sidecar's healthcheck asserts the rules are present; the decoder runs its own containment self-test every ten minutes and answers 503 (previews go blank) while any private target is reachable — metric `irc_previews_selftest_ok`.
 - Whole-exit outage drill (also stops torrents and the operator proxy's Mullvad mode): stop `cn-infra-wg-mullvad` on infra and re-run `scripts/leak-test.sh`; section 3 must report no egress.
+- What leaves kaiser's bridge from this stack (captured 2026-12-20 across a sidecar recreate, lookups of the IRC hosts and fetches from the app and the decoder): only tailscaled's own packets — Headscale, DERP relays and STUN, WireGuard endpoints. Nothing to port 53/853 (lookups go to MagicDNS and are resolved by the exit node) and no IRC ports. To repeat it: `tcpdump -ni br-<network id> 'src net 172.30.13.0/24 and not dst net 172.30.13.0/24'` from a host-network container (kaiser has no tcpdump).
+- **Throughput is about 15–22 Mbit/s (2–3 MB/s)**, measured the same day. The path to the exit node is relayed through a Tailscale DERP server (`relay "nyc"` beside `infra-mullvad` in `tailscale status`): infra's `ts-mullvad` sits behind Mullvad's NAT, so no direct path forms, and infra is a Pi 3B. The torrent sidecar has the same path. That is the ceiling for DCC transfers.
 
 ### A network refuses the exit
 
