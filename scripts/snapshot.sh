@@ -39,14 +39,23 @@ const out = path.join(dir, "lurker-" + process.env.SNAP_TS + ".db"), tmp = out +
 const version = require("/app/package.json").version;
 fs.mkdirSync(dir, { recursive: true });
 fs.mkdirSync(off, { recursive: true });
+// leftovers of an interrupted run (or of SQLite's -wal/-shm beside a temp copy)
+const sweep = () => {
+  for (const f of fs.readdirSync(dir)) if (/\.tmp(-wal|-shm)?$/.test(f)) fs.rmSync(path.join(dir, f), { force: true });
+};
+sweep();
 const src = new D(process.env.DATABASE_PATH, { readonly: true, fileMustExist: true });
 src.backup(tmp).then(() => {
   src.close();
-  const chk = new D(tmp, { readonly: true });
+  // The copy inherits WAL mode; fold it into ONE self-contained file (no
+  // -wal/-shm needed to restore it), then check it.
+  const chk = new D(tmp);
+  chk.pragma("journal_mode = DELETE");
   const ok = chk.pragma("integrity_check", { simple: true });
   chk.close();
   if (ok !== "ok") throw new Error("integrity_check: " + ok);
   fs.renameSync(tmp, out);
+  sweep();
   fs.writeFileSync(out.replace(/\.db$/, ".version"), version + "\n");
   const latest = path.join(off, "lurker.db");
   fs.copyFileSync(out, latest + ".tmp");
@@ -60,7 +69,7 @@ src.backup(tmp).then(() => {
   console.log(["OK", out, fs.statSync(out).size, version, Math.min(snaps.length, keep)].join(" "));
 }).catch((e) => {
   console.error(e);
-  try { fs.rmSync(tmp, { force: true }); } catch {}
+  try { sweep(); } catch {}
   process.exit(1);
 });
 JS
