@@ -1,0 +1,129 @@
+# cn-irc smoke test — a THROWAWAY project (cn-irc-smoke). Run it with
+# test/run.sh, which removes it again (containers, network, volumes).
+#
+# It proves what cannot be proven in production, where Lurker refuses DCC
+# offers that point at private addresses:
+#   - the upstream image runs as the NFS identity 1024:100 with HOME=/tmp
+#   - a DCC SEND is received end to end (offer → approval → dial out → write →
+#     CRC verdict) and the file lands under <dir>/<username>/ owned 1024:100
+#   - scripts/bootstrap.py, scripts/snapshot.sh and scripts/probe.sh work
+#     against a real instance
+#
+# Shape mirrors production where it matters: `netns` stands in for the ts-irc
+# sidecar (the app and the engine share its namespace, the engine on loopback).
+# The network is `internal`: nothing here can reach the internet or the LAN,
+# and nothing is published. The secrets below are test constants, not secrets.
+name: cn-irc-smoke
+services:
+  # named volumes start root-owned; hand them to the app's UID first
+  init-perms:
+    image: alpine:3.20
+    command: ["sh", "-c", "chown 1024:100 /data /downloads && chmod 0750 /data"]
+    network_mode: none
+    volumes:
+      - data:/data
+      - downloads:/downloads
+    restart: "no"
+
+  # fake IRC server + DCC sender (bot)
+  fakeirc:
+    image: python:3-alpine
+    working_dir: /test
+    command: ["python", "-u", "fakeirc.py"]
+    environment:
+      - DCC_IP=172.31.250.10
+    volumes:
+      - ./:/test:ro
+    networks:
+      smoke:
+        ipv4_address: 172.31.250.10
+
+  # stands in for the ts-irc sidecar: owns the namespace
+  netns:
+    image: alpine:3.20
+    command: ["sleep", "infinity"]
+    stop_grace_period: 1s
+    networks:
+      smoke:
+        ipv4_address: 172.31.250.20
+
+  lurker-engine:
+    image: ghcr.io/amiantos/lurker:engine-1
+    network_mode: "service:netns"
+    user: "1024:100"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["node_modules/.bin/tsx", "server/engine.ts"]
+    environment:
+      - NODE_ENV=production
+      - HOME=/tmp
+      - LURKER_ENGINE_SECRET=smoke-engine-secret-not-a-secret
+      - LURKER_ENGINE_LISTEN=127.0.0.1:8016
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:8016/healthz',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  lurker:
+    image: ghcr.io/amiantos/lurker:latest
+    network_mode: "service:netns"
+    user: "1024:100"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      - NODE_ENV=production
+      - HOME=/tmp
+      - PORT=8015
+      - DATABASE_PATH=/app/data/lurker.db
+      - SESSION_SECRET=smoke-session-secret-not-a-secret-smoke-session-secret
+      - LURKER_SECRET_KEY=c21va2UtdGVzdC1rZXktbm90LWEtc2VjcmV0LTAxMjM=
+      - LURKER_DCC_ENABLED=true
+      - LURKER_DCC_DIR=/downloads
+      # TEST ONLY: the bot lives on a private address. Never set in production.
+      - LURKER_DCC_ALLOW_PRIVATE_HOSTS=true
+      - LURKER_ENGINE_URL=tcp://127.0.0.1:8016
+      - LURKER_ENGINE_SECRET=smoke-engine-secret-not-a-secret
+    volumes:
+      - data:/app/data
+      - downloads:/downloads
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8015/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 2m
+    depends_on:
+      init-perms:
+        condition: service_completed_successfully
+      lurker-engine:
+        condition: service_started
+
+  # REST driver; started by run.sh with `docker compose run`
+  driver:
+    image: python:3-alpine
+    working_dir: /test
+    command: ["python", "-u", "drive.py"]
+    environment:
+      - LURKER_URL=http://172.31.250.20:8015
+      - LURKER_ADMIN_USER=smoke
+      - LURKER_ADMIN_PASSWORD=smoke-admin-password-not-a-secret
+      - IRC_HOST=172.31.250.10
+    volumes:
+      - ./:/test:ro
+      - ../scripts:/scripts:ro
+    networks:
+      - smoke
+    profiles: [driver]
+
+networks:
+  smoke:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.31.250.0/24
+
+volumes:
+  data:
+  downloads:

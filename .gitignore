@@ -1,0 +1,6 @@
+.env
+data/
+textfile/
+*.bak
+.DS_Store
+__pycache__/

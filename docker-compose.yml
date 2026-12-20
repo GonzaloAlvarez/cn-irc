@@ -1,0 +1,465 @@
+# cn-irc — Lurker (always-on web IRC client + bouncer, github.com/amiantos/lurker)
+# on kaiser.lan at https://irc.lab.gn.al, with DCC/XDCC downloads landing on the
+# raidnas NFS export (/volume1/data/irc/<username>/).
+#
+# Shape: a kaiser sidecar stack whose sidecar is Mullvad-gated, like
+# cn-bittorrent's ts-torrent. ts-irc (node `irc`, tag:vpn-client) owns the
+# netns; its entrypoint installs an OUTPUT default-deny kill-switch BEFORE
+# tailscaled starts and selects infra-mullvad as the exit node, so every IRC
+# connection, every DCC transfer and every link-preview fetch leaves through
+# Mullvad or not at all. The home WAN address is never shown to IRC networks,
+# DCC peers or previewed sites.
+#
+#   browser ─ traefik-lan (LAN, step-ca) ─ 127.0.0.1:8015 ─┐
+#   browser ─ traefik-lab (tailnet, LE) ─ irc.ts.gn.al:8015 ┴► lurker ─► lurker-engine ─► IRC ─► Mullvad
+#                                                              │ └─► DCC peers ──────────────► Mullvad
+#                                                              └─► lurker-previews ─► linked sites ─► Mullvad
+#
+# Three containers from upstream share the netns, each under its own UID so the
+# kill-switch can tell them apart (kill-switch/ts-irc-init.sh):
+#   lurker          1024:100  the app; writes DCC files as the NFS identity
+#   lurker-engine   1024:100  holds the IRC sockets, so an app update or
+#                             restart does NOT disconnect from IRC
+#   lurker-previews 1000:1000 link-preview decoder: parses hostile bytes
+#                             (libvips, ffmpeg); may answer Lurker, may not
+#                             dial anything private
+#
+# What reconnects IRC: recreating ts-irc (Tailscale image update, the watchdog
+# after a sidecar restart) or restarting the whole stack / boot unit. Routine
+# changes are scoped recreates: `up -d --force-recreate --no-deps <service>`.
+#
+# Canonical origin https://irc.lab.gn.al on both sides (split horizon):
+# passkeys (WebAuthn RP id), the Secure session cookie and the /ws same-origin
+# check are bound to it; irc.kaiser.lan 301s in cn-home. Lurker's own login
+# (password + passkeys), no Authentik gate: it has native apps and API tokens.
+#
+# Update policy — deliberately floating, a recorded exception to "monitor-only
+# for apps that migrate on boot": upstream ships security fixes only in
+# `latest`, and this app reads hostile input. kaiser's Watchtower updates
+# lurker and lurker-previews; `engine-1` moves only when upstream changes the
+# engine. The rollback point is scripts/snapshot.sh (every 6 h, records the app
+# version). To roll back: pin the tag here with a watchtower enable=false label
+# and an unpin condition, then restore a snapshot (README).
+#
+# Backups: scripts/snapshot.sh → ./data/snapshots (7 kept) and ./data/offsite
+# (newest); offen ships ./data/offsite + ./data/uploads to S3
+# cloudnet-lab-storage/irc/ and raidnas WebDAV /irc/ on Sunday 06:30. The DCC
+# files on the NAS and the preview cache are not backed up, by decision.
+services:
+  # ── NFS preflight: refuse to start on a placeholder directory ─────────────
+  mount-precheck:
+    image: alpine:3.20
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        mountpoint -q /nfs-check || { echo "FAIL: NFS not mounted at /home/gonzalo/docker/data/nfs"; exit 1; }
+        # Assert it's REALLY the NFS share, not the empty local placeholder a
+        # failed mount leaves behind (cn-roms/cn-media outage, 2026-06-22).
+        test "$$(stat -f -c %T /nfs-check)" = nfs || { echo "FAIL: /nfs-check is not nfs ($$(stat -f -c %T /nfs-check)) — refusing to start on placeholder"; exit 1; }
+        test -d /nfs-check/irc || { echo "FAIL: /irc missing on NFS (sudo install -d -o 1024 -g 100 /home/gonzalo/docker/data/nfs/irc)"; exit 1; }
+        test "$$(stat -c %u:%g /nfs-check/irc)" = 1024:100 || { echo "FAIL: /irc is owned by $$(stat -c %u:%g /nfs-check/irc), Lurker writes as 1024:100"; exit 1; }
+        echo "NFS OK ($$(df -h /nfs-check | tail -1 | awk '{print $$4}') free)"
+    volumes:
+      - /home/gonzalo/docker/data/nfs:/nfs-check:ro
+    restart: "no"
+
+  # ── Tailscale sidecar: owns the netns; Mullvad exit + kill-switch ──────────
+  ts-irc:
+    image: tailscale/tailscale:latest
+    hostname: ts-irc
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+    volumes:
+      - ts_state:/var/lib/tailscale
+      # Directory mount, not the single file: a file bind keeps the old inode
+      # after `git pull` (homelab CLAUDE.md gotcha 4).
+      - ./kill-switch:/kill-switch:ro
+      - /lib/modules:/lib/modules:ro
+    environment:
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_AUTHKEY=${IRC_AUTHKEY}
+      - TS_HOSTNAME=irc
+      - TS_ACCEPT_DNS=true
+      - TS_AUTH_ONCE=true
+      - TS_USERSPACE=false
+      - TS_TAILSCALED_EXTRA_ARGS=--tun=tailscale0
+      # --exit-node must be an IP (100.64.0.17 = infra-mullvad): a name cannot
+      # resolve before the first netmap. --exit-node-allow-lan-access keeps the
+      # project bridge reachable, which the published port's replies need.
+      - TS_EXTRA_ARGS=--login-server=https://${HEADSCALE_DOMAIN} --exit-node=100.64.0.17 --exit-node-allow-lan-access=true
+      # UIDs the kill-switch scopes its rules to. They MUST equal the `user:`
+      # of the services below; change both together.
+      - APP_UID=1024
+      - DECODER_UID=1000
+      - DECODER_PORT=8030
+    entrypoint: ["/kill-switch/ts-irc-init.sh"]
+    ports:
+      # Host port 8015 — confirmed free on kaiser (ss -tlnp, 2026-12-19).
+      # Lurker listens on 8015 inside the netns; traefik-lan dials it here.
+      - "127.0.0.1:8015:8015"
+    depends_on:
+      mount-precheck:
+        condition: service_completed_successfully
+    healthcheck:
+      # Tailnet address AND the kill-switch in place. If the rules ever vanish
+      # the sidecar turns unhealthy and the reconciler rebuilds the netns (the
+      # entrypoint reinstalls them; the watchdog then recreates the dependents).
+      test: ["CMD-SHELL", "tailscale ip --4 >/dev/null 2>&1 && iptables -S OUTPUT | grep -q -- '-P OUTPUT DROP' && [ \"$$(iptables -S OUTPUT | grep -c -- '--uid-owner')\" -ge 8 ]"]
+      interval: 10s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+
+  # ── IRC engine: holds the IRC sockets across app updates ───────────────────
+  # Same image as the app under its own tag lineage (`engine-1` moves only when
+  # a release changes the engine). Explicit environment, no env_file: an
+  # unrelated .env edit must never change this service's config hash, because
+  # recreating it is what disconnects from IRC.
+  lurker-engine:
+    image: ghcr.io/amiantos/lurker:engine-1
+    network_mode: "service:ts-irc"
+    user: "1024:100"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["node_modules/.bin/tsx", "server/engine.ts"]
+    environment:
+      - NODE_ENV=production
+      # UID 1024 has no passwd entry in the image; give it a writable home.
+      - HOME=/tmp
+      - LURKER_ENGINE_SECRET=${LURKER_ENGINE_SECRET}
+      # Loopback of the shared netns: reachable by the app, by nothing outside,
+      # and (kill-switch rule 4) not by the decoder.
+      - LURKER_ENGINE_LISTEN=127.0.0.1:8016
+    healthcheck:
+      # Wide budget on purpose: the reconciler recreates an `unhealthy`
+      # container older than 5 minutes, and recreating this one drops IRC.
+      # 10 × 30 s of consecutive failures before it is called unhealthy.
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:8016/healthz',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+      start_interval: 2s
+    depends_on:
+      ts-irc:
+        condition: service_healthy
+    logging:
+      options:
+        max-size: 20m
+        max-file: "3"
+    restart: unless-stopped
+
+  # ── Lurker: the web client, the DCC download manager ───────────────────────
+  lurker:
+    image: ghcr.io/amiantos/lurker:latest
+    network_mode: "service:ts-irc"
+    # The raidnas export only grants 1024:100 (Synology ACL; the 0777 bits are
+    # cosmetic). The image has no PUID switch, so the whole process runs as
+    # that identity; ./data is owned by it too (setup.sh).
+    user: "1024:100"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      - NODE_ENV=production
+      - HOME=/tmp
+      # HOST stays unset: bind all interfaces of the netns (LAN publish on the
+      # bridge address, tailnet address for traefik-lab) — gotcha 18.
+      - PORT=8015
+      - DATABASE_PATH=/app/data/lurker.db
+      # RETAINED (Kauket): session signing, and the AES-256-GCM key that
+      # encrypts stored IRC passwords at rest, so snapshots hold ciphertext.
+      - SESSION_SECRET=${SESSION_SECRET}
+      - LURKER_SECRET_KEY=${LURKER_SECRET_KEY}
+      # Browsers always arrive over HTTPS through one of the two Traefiks,
+      # which also set X-Forwarded-For (login throttling keys on it).
+      - COOKIE_SECURE=true
+      - LURKER_TRUST_PROXY=true
+      - PUBLIC_BASE_URL=https://irc.${LAB_DOMAIN}
+      - WEBAUTHN_RP_ID=irc.${LAB_DOMAIN}
+      - WEBAUTHN_RP_NAME=Lurker
+      - WEBAUTHN_ORIGIN=https://irc.${LAB_DOMAIN}
+      # DCC: receive side runs here; files land in /downloads/<username>/.
+      # Passive offers and active sends need inbound ports, which Mullvad does
+      # not forward — LURKER_DCC_EXTERNAL_HOST / LISTEN_PORT_* stay unset.
+      - LURKER_DCC_ENABLED=true
+      - LURKER_DCC_DIR=/downloads
+      - LURKER_DCC_MAX_FILE_MB=${LURKER_DCC_MAX_FILE_MB:-0}
+      - LURKER_ENGINE_URL=tcp://127.0.0.1:8016
+      - LURKER_ENGINE_SECRET=${LURKER_ENGINE_SECRET}
+      # Presence of this URL is the whole enable switch for link previews.
+      - LURKER_PREVIEWS_URL=http://127.0.0.1:8030
+      # Needed for video posters; ≤ 2 GiB under ./data/preview-cache (a cache,
+      # not data: excluded from backups).
+      - LURKER_PREVIEW_CACHE_MODE=local
+      # USER_AGENT_CONTACT stays unset: it is sent in CTCP VERSION replies and
+      # would publish the lab's hostname on IRC.
+    volumes:
+      - ./data:/app/data
+      # Only this subtree — the NFS root holds unrelated files and key
+      # material. create_host_path:false: nobody (compose, Watchtower, the
+      # reconciler) may ever create a local placeholder in its place.
+      - type: bind
+        source: /home/gonzalo/docker/data/nfs/irc
+        target: /downloads
+        bind:
+          create_host_path: false
+    healthcheck:
+      # /api/health is static, unauthenticated JSON. Long start period: the
+      # first boot after an update migrates SQLite.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8015/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 5m
+      start_interval: 5s
+    depends_on:
+      ts-irc:
+        condition: service_healthy
+      lurker-engine:
+        condition: service_started
+    logging:
+      options:
+        max-size: 20m
+        max-file: "3"
+    restart: unless-stopped
+
+  # ── Link-preview decoder: fetches and decodes what strangers paste ─────────
+  # Upstream runs it on a bridge of its own so it can reach the internet and
+  # nothing private. Here it must share the netns to leave through Mullvad, so
+  # the kill-switch enforces the same property per UID (rules 3, 4 and 6), and
+  # the decoder's own self-test proves it every ten minutes: it answers 503
+  # (previews go blank) while any target below is reachable.
+  lurker-previews:
+    image: ghcr.io/amiantos/lurker-previews:latest
+    network_mode: "service:ts-irc"
+    # Pinned to what the image declares (USER node): the kill-switch matches
+    # this UID whatever a future image does. Equals DECODER_UID above.
+    user: "1000:1000"
+    environment:
+      - HOST=127.0.0.1
+      - PORT=8030
+      - LURKER_PREVIEWS_ALLOW_PRIVATE=0
+      # Things that ARE listening and must NOT be reachable from this
+      # container: Lurker, the engine, node-exporter, traefik-lab and Consul
+      # on the VPS (every tailnet node may reach tag:infra:443 by ACL).
+      - "LURKER_PREVIEWS_SELFTEST_TARGETS=127.0.0.1:8015,127.0.0.1:8016,127.0.0.1:9100,${INFRA_VPS_TAILNET_IP}:443,${INFRA_VPS_TAILNET_IP}:8500,[::1]:8015"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 128
+    ipc: none
+    healthcheck:
+      # Liveness only: 503 means "self-test failing", which a recreate cannot
+      # fix (the rules live in the sidecar), so it must not look unhealthy to
+      # the reconciler. Containment is alerted from scripts/probe.sh instead.
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:8030/health',r=>process.exit(r.statusCode===200||r.statusCode===503?0:1)).on('error',()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    depends_on:
+      ts-irc:
+        condition: service_healthy
+    logging:
+      options:
+        max-size: 20m
+        max-file: "3"
+    restart: unless-stopped
+
+  # ── Consul self-registration: makes irc.lab.gn.al routable via traefik-lab ──
+  consul-register:
+    image: curlimages/curl:8.8.0
+    network_mode: "service:ts-irc"
+    environment:
+      - CONSUL_ADDR=http://${INFRA_VPS_TAILNET_IP}:8500
+      - TAILNET_HOST=irc.${TAILNET_DOMAIN}
+      - LAB_DOMAIN=${LAB_DOMAIN}
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        register() {
+          NAME=$$1; PORT=$$2; SUB=$$3
+          PAYLOAD=$$(cat <<JSON
+        {
+          "Name": "$$NAME",
+          "ID": "$$NAME-irc",
+          "Address": "$$TAILNET_HOST",
+          "Port": $$PORT,
+          "Tags": [
+            "traefik.enable=true",
+            "traefik.http.routers.$$NAME.rule=Host(\`$$SUB.$$LAB_DOMAIN\`)",
+            "traefik.http.routers.$$NAME.entrypoints=websecure",
+            "traefik.http.routers.$$NAME.tls=true",
+            "traefik.http.routers.$$NAME.tls.certresolver=dns"
+          ],
+          "Check": {
+            "TCP": "$$TAILNET_HOST:$$PORT",
+            "Interval": "10s",
+            "DeregisterCriticalServiceAfter": "2m"
+          }
+        }
+        JSON
+          )
+          curl -sf -X PUT "$$CONSUL_ADDR/v1/agent/service/register" \
+               -H "Content-Type: application/json" -d "$$PAYLOAD" >/dev/null \
+            && echo "registered $$NAME ($$SUB.$$LAB_DOMAIN -> :$$PORT)" \
+            || echo "FAILED to register $$NAME" >&2
+        }
+        while true; do
+          register irc 8015 irc
+          sleep 60
+        done
+    depends_on:
+      ts-irc:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ── promtail: ship this stack's container logs to the VPS Loki ──
+  promtail:
+    image: grafana/promtail:3.4.2
+    network_mode: "service:ts-irc"
+    command: ["-config.file=/etc/promtail/promtail.yml", "-config.expand-env=true"]
+    volumes:
+      - ./promtail/promtail.yml:/etc/promtail/promtail.yml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      - INFRA_VPS_TAILNET_IP=${INFRA_VPS_TAILNET_IP}
+    depends_on:
+      ts-irc:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ── node-exporter: host metrics (:9100) + this stack's textfile metrics ──
+  # ./textfile carries irc_* from scripts/probe.sh and scripts/snapshot.sh (a
+  # dedicated dir: the host-wide textfile dir would re-export kaiser's
+  # resilience_* series under this stack's labels). Scraped by the VPS at
+  # irc.ts.gn.al:9100 (tag:infra → tag:vpn-client:9100 already exists).
+  node-exporter:
+    image: prom/node-exporter:latest
+    network_mode: "service:ts-irc"
+    command:
+      - "--path.procfs=/host/proc"
+      - "--path.sysfs=/host/sys"
+      - "--path.rootfs=/rootfs"
+      - "--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)"
+      - "--collector.textfile.directory=/textfile"
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+      - ./textfile:/textfile:ro
+    depends_on:
+      ts-irc:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ── offen: weekly off-site tar (Sun 06:30 — alerts 06:00 is the last sibling) ──
+  # Ships the newest SQLite snapshot (./data/offsite, written by
+  # scripts/snapshot.sh — never the live database) and local uploads.
+  backup:
+    image: offen/docker-volume-backup:v2.43.4
+    environment:
+      - BACKUP_CRON_EXPRESSION=30 6 * * 0
+      - BACKUP_FILENAME=irc-%Y-%m-%dT%H-%M-%S.tar.gz
+      - BACKUP_RETENTION_DAYS=56
+      - AWS_S3_BUCKET_NAME=${BACKUP_S3_BUCKET}
+      - AWS_ACCESS_KEY_ID=${BACKUP_AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${BACKUP_AWS_SECRET_ACCESS_KEY}
+      - AWS_S3_REGION=${BACKUP_AWS_REGION}
+      - AWS_S3_PATH=irc/
+      - WEBDAV_URL=${BACKUP_WEBDAV_URL}
+      - WEBDAV_PATH=/irc/
+      - WEBDAV_USERNAME=${BACKUP_WEBDAV_USER}
+      - WEBDAV_PASSWORD=${BACKUP_WEBDAV_PASSWORD}
+      - NOTIFICATION_URLS=smtp://${SMTP_USERNAME}:${SMTP_PASSWORD}@${SMTP_HOST}:${SMTP_PORT}/?from=${SMTP_FROM}&to=${ALERT_EMAIL}&starttls=yes
+      - NOTIFICATION_LEVEL=info
+      - TZ=${TIMEZONE}
+    volumes:
+      - ./data/offsite:/backup/db:ro
+      - ./data/uploads:/backup/uploads:ro
+    restart: unless-stopped
+
+  # ── ts-irc watchdog: force-recreate dependents on netns drift (copied whole from cn-alerts) ──
+  ts-irc-watchdog:
+    image: docker:cli
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${PWD}:${PWD}
+    working_dir: ${PWD}
+    command:
+      - /bin/sh
+      - -c
+      - |
+        until apk add --no-cache docker-cli-compose >/dev/null 2>&1; do echo "[watchdog] waiting for network to install docker-cli-compose"; sleep 5; done
+        DEPS="lurker lurker-engine lurker-previews consul-register promtail node-exporter"
+        ACTION_THRESHOLD=3
+        ACTION_COUNT=0
+        echo "[watchdog] ready, polling dependents every 10s ($$DEPS), drift threshold $$ACTION_THRESHOLD polls"
+        while true; do
+          TS_ID=$$(docker inspect cn-irc-ts-irc-1 --format "{{.Id}}" 2>/dev/null || true)
+          if [ -n "$$TS_ID" ]; then
+            NEED_RECREATE=""
+            NEED_START=""
+            for dep in $$DEPS; do
+              INFO=$$(docker inspect cn-irc-$$dep-1 --format "{{.HostConfig.NetworkMode}} {{.State.Status}}" 2>/dev/null || true)
+              [ -n "$$INFO" ] || continue
+              DEP_NM=$$(echo "$$INFO" | awk "{print \$$1}")
+              DEP_STATUS=$$(echo "$$INFO" | awk "{print \$$2}")
+              DEP_TARGET=$${DEP_NM#container:}
+              if [ "$$DEP_TARGET" != "$$TS_ID" ]; then
+                NEED_RECREATE="$$NEED_RECREATE $$dep"
+              elif [ "$$DEP_STATUS" != "running" ]; then
+                NEED_START="$$NEED_START $$dep"
+              fi
+            done
+            if [ -n "$$NEED_RECREATE" ] || [ -n "$$NEED_START" ]; then
+              ACTION_COUNT=$$((ACTION_COUNT + 1))
+              if [ "$$ACTION_COUNT" -ge "$$ACTION_THRESHOLD" ]; then
+                if [ -n "$$NEED_RECREATE" ]; then
+                  echo "[watchdog] persistent drift on:$$NEED_RECREATE -- recreating"
+                  docker compose -p cn-irc up -d --force-recreate --no-deps $$NEED_RECREATE \
+                    && echo "[watchdog] recreate OK" || echo "[watchdog] recreate FAILED"
+                fi
+                if [ -n "$$NEED_START" ]; then
+                  echo "[watchdog] persistent stopped on:$$NEED_START -- starting"
+                  docker compose -p cn-irc start $$NEED_START \
+                    && echo "[watchdog] start OK" || echo "[watchdog] start FAILED"
+                fi
+                ACTION_COUNT=0
+              else
+                echo "[watchdog] action pending (drift:$$NEED_RECREATE start:$$NEED_START count=$$ACTION_COUNT/$$ACTION_THRESHOLD)"
+              fi
+            else
+              ACTION_COUNT=0
+            fi
+          fi
+          sleep 10
+        done
+    restart: unless-stopped
+
+networks:
+  default:
+    ipam:
+      driver: default
+      config:
+        # 172.30.13.0/24 — fleet-wide sequence: roms .0, fitness .1, books .2,
+        # librechat .3, exercises .4, nvr .5, printer .6, llmrouter .7,
+        # paperless .8, opencloud .9, gitlab .10, vulcan .11, alerts .12. Pins
+        # live below .128; the dynamic range is the upper half so they cannot
+        # collide. The kill-switch drops the decoder's traffic to this subnet.
+        - subnet: 172.30.13.0/24
+          ip_range: 172.30.13.128/25
+
+volumes:
+  ts_state:

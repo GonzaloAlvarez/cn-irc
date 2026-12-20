@@ -1,0 +1,30 @@
+# amun-docker resiliency manifest — installs a docker-compose@cn-irc boot unit
+# (NFS-mount-gated) + an /etc/cron.d reconcile job + the snapshot and probe
+# crons. See amun-docker README.
+#
+# Restarting the unit is `compose down` + `up`: it rebuilds the sidecar's
+# network namespace and therefore DISCONNECTS FROM IRC. Routine changes are
+# scoped recreates (`up -d --force-recreate --no-deps <service>`), never a
+# unit restart.
+boot:
+  enabled: true
+  # DCC downloads land on the raidnas NFS mount; gate boot on it and tear the
+  # stack down if the mount itself fails (BindsTo the derived .mount unit)
+  # rather than letting Lurker write into an empty local placeholder.
+  nfs_mount: /home/gonzalo/docker/data/nfs
+  binds_to_mount: true
+  require_paths:
+    - /home/gonzalo/docker/data/nfs/irc
+  # kaiser NFS chain: cn-bittorrent → cn-media → cn-roms → cn-books → cn-paperless → cn-irc
+  after: [cn-paperless]
+reconcile:
+  enabled: true
+  schedule: "*/5 * * * *"
+cron:
+  # Online SQLite snapshot every 6 h into ./data/snapshots (7 kept) and
+  # ./data/offsite (what offen ships on Sunday 06:30). The rollback point for
+  # the floating image; independent of Watchtower's schedule and time zone.
+  - { name: snapshot, schedule: "40 */6 * * *", script: scripts/snapshot.sh }
+  # irc_* textfile metrics: IRC connections held by the engine, the decoder's
+  # containment self-test, the DCC directory really being the NAS.
+  - { name: probe, schedule: "*/10 * * * *", script: scripts/probe.sh }
