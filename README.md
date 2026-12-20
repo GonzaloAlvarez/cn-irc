@@ -62,19 +62,20 @@ docker compose -p cn-irc exec lurker npm run --silent recovery-link -- <username
 
 ## Networks and accounts
 
-All three are built-in presets (Add network → pick it). `scripts/egress-preflight.py` tells you whether a network accepts the address this stack leaves from (results of 2026-12-20 below).
+All three are built-in presets (Add network → pick it). A network judges the address this stack leaves from: the exit address of the Mullvad server infra's tunnel points at — `us-nyc-wg-003` (`23.162.8.154`) since 2026-12-20.
 
-| Network | Through Mullvad | What to do |
+| Network | From the current exit (2026-12-20) | Notes |
 |---|---|---|
 | IRCHighWay (`irc.irchighway.net:6697`) | accepted | the servers present a self-signed certificate: trust it when adding the network |
-| Libera.Chat (`irc.libera.chat:6697`) | SASL required | Libera only takes VPN ranges with a NickServ account that has a verified e-mail. Register the account from a non-VPN connection first (for example https://web.libera.chat), then put the account and password into the network's SASL fields |
-| Undernet (`irc.undernet.org:6667`) | depends on the exit address | Undernet rejects addresses on the ircbl.org blocklist (`465 … DNSBL listed`). Other Mullvad exit addresses were accepted; see *A network refuses the exit* below |
+| Libera.Chat (`irc.libera.chat:6697`) | accepted | from other Mullvad servers tried that day (DataPacket, M247, Tzulo) Libera demanded SASL instead: a NickServ account with a verified e-mail, registered from a non-VPN connection first (for example https://web.libera.chat). Expect that again if the exit changes |
+| Undernet (`irc.undernet.org:6667`) | accepted | Undernet rejects any address listed on ircbl.org at registration (`465 … DNSBL listed`). Check the listing passively, below |
 
 ```sh
-# from inside the stack's namespace (python image is pulled on first use)
+# passive: which address do we leave from, and do the blocklists IRC networks use list it?
 docker run --rm -i --network container:cn-irc-ts-irc-1 python:3-alpine python - < scripts/egress-preflight.py
-docker run --rm -i --network container:cn-irc-ts-irc-1 python:3-alpine python - irc.undernet.org:6667 < scripts/egress-preflight.py
 ```
+
+**Never test a network with a made-up identity.** The first version of that script registered with a random nick, username and real name and quit at once, which is what a drone looks like. On 2026-12-19/20 Undernet's automation matched those identities and put the *exit address* on ircbl.org (category "regex pattern") each time: first the address the tunnel had always used (`us-nyc-wg-302`, which Undernet accepted until that probe), then two more Mullvad servers during a pretest (`us-nyc-wg-001`, `us-nyc-wg-002`). A listing stays until ircbl.org is asked to remove it. The script is passive now; registering needs `--register <a nick you would really use>` and is one registration, not a sweep. The real test of a network is connecting to it in Lurker.
 
 ## Files over DCC
 
@@ -131,15 +132,10 @@ cat textfile/irc_probe.prom                                   # what the alerts 
 
 ### A network refuses the exit
 
-Blocklists work per address, and Mullvad's exits come and go on them. `scripts/egress-preflight.py` reports `ACCEPTED`, `SASL-REQUIRED` or `REFUSED` with the server's own words. To learn whether *another* Mullvad exit would be accepted without switching anything, run the probe from inside the Mullvad tunnel through one of Mullvad's per-relay SOCKS5 proxies (names: `https://api.mullvad.net/www/relays/wireguard/`, field `socks_name`):
+Blocklists work per address, and a shared VPN address can land on one at any time (through someone else's behaviour, or your own — see *Networks and accounts*). Lurker's network buffer shows what the server answered; `scripts/egress-preflight.py` names the exit address and says whether ircbl.org or DroneBL list it. A listed exit leaves two ways out:
 
-```sh
-# on infra.lan
-docker run --rm -i --network container:cn-infra-wg-mullvad python:3-alpine python - \
-    --socks nl-ams-wg-socks5-004.relays.mullvad.net:1080 irc.undernet.org:6667 < egress-preflight.py
-```
-
-The exit this stack uses is the one infra's WireGuard tunnel points at (`cn-infra`); it is shared with cn-bittorrent and the operator proxy.
+- a removal request at the blocklist (Undernet's refusal carries the link: `https://ircbl.org/lookup?ip=<address>&network=undernet`);
+- another Mullvad server. The exit is the one infra's WireGuard tunnel points at, shared with cn-bittorrent and the operator proxy; [cn-infra's README](../cn-infra/README.md) has the switch procedure, including how to learn a candidate's exit address and check it against the blocklists **before** switching and without contacting any IRC network.
 
 ## State, backup, restore
 
@@ -207,7 +203,7 @@ There is no dashboard: nothing here is worth a panel beyond the alerts.
 
 - **The page loads but never connects** (WebSocket 403): Lurker compares the browser's Origin with the forwarded Host. `docker compose -p cn-irc logs lurker | grep 'upgrade refused'` shows the two values. The name must be `irc.lab.gn.al` on both Traefiks (`passHostHeader` on the LAN router).
 - **Every network is disconnected**: `scripts/leak-test.sh`. No egress → the exit node (`tailscale status` in the sidecar, then infra's `cn-infra-wg-mullvad`). Egress fine → `docker compose -p cn-irc logs lurker-engine`; the app logs whether the engine refused it or is merely unreachable.
-- **One network will not connect**: `scripts/egress-preflight.py host:port`. `REFUSED … DNSBL` is the exit address; `SASL-REQUIRED` is the account.
+- **One network will not connect**: read the server's answer in the network's buffer in Lurker. `465 … DNSBL listed` is the exit address (run `scripts/egress-preflight.py`, then *A network refuses the exit*); a SASL demand is the account (*Networks and accounts*). Do not probe with throwaway identities.
 - **Previews are blank**: `irc_previews_selftest_ok` 0 or `curl` of the decoder's `/health` from the `lurker` container answering 503 → the isolation rules lapsed; `docker compose -p cn-irc up -d --force-recreate --no-deps ts-irc` reinstalls them (reconnects IRC) and the watchdog recreates the rest. Otherwise check the two per-user toggles in Settings → Chat.
 - **A transfer fails at once**: the DCC window shows the reason. "Passive" offers and offers pointing at private addresses are refused by design; `irc_dcc_dir_ok` 0 means `/downloads` is not the NAS (the stack should not even be running then: check the mount and `mount-precheck`).
 - **`setup.sh` dies on the NFS contract**: the mount is a placeholder directory or `irc/` has the wrong owner. Fix the mount first; never create the directory locally.
