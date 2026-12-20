@@ -45,7 +45,7 @@ Design, placement and shared contracts are in [homelab/architecture.md](../homel
 | `ts-irc-watchdog` | recreates the six namespace members after a sidecar restart | |
 | `backup` | offen, Sunday 06:30 | ships `./data/offsite` + `./data/uploads` to S3 and WebDAV |
 
-Access: Lurker's own login (password + passkeys). No Authentik gate: Lurker has no OIDC, and a browser gate would break its native apps and API tokens. `irc.kaiser.lan` 301s to the canonical name, because passkeys, the Secure cookie and the WebSocket origin check are bound to one origin.
+Access: Lurker's own login (password + passkeys). Lurker has no single sign-on — no OIDC, no trusted-header login (upstream issue #1217 is open) — so Authentik cannot replace its login. An Authentik forward-auth gate in front (the Shelfmark/Frigate pattern, with Lurker's login behind it) was put to the operator on 2026-12-20 and declined: own login only, which keeps the phone apps and API tokens working. Revisit when upstream ships SSO. `irc.kaiser.lan` 301s to the canonical name, because passkeys, the Secure cookie and the WebSocket origin check are bound to one origin.
 
 ## First install
 
